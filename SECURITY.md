@@ -27,7 +27,7 @@
    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\fastsh\cache\web", "$env:LOCALAPPDATA\fastsh\ui-profile"
    Remove-Item -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\fastsh\metrics.jsonl", "$env:TEMP\fastsh-out-*.txt"
    ```
-4. **Search credentials:** `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, and `SEARXNG_URL` are sent only to the matching provider and never echoed.
+4. **Search credentials:** `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `SEARXNG_URL`, and `KEENABLE_API_KEY` are sent only to the matching provider and never echoed. The keyless Keenable endpoint is used only when `KEENABLE_KEYLESS=1` is set explicitly and no key above is configured; it sends the search query to `api.keenable.ai` without a key.
 
 ---
 

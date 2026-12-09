@@ -2423,6 +2423,10 @@ pub enum SearchProvider {
     Tavily(String),
     Exa(String),
     Searxng(String),
+    /// Keenable: `Some(key)` is the keyed `/v1/search`; `None` is the keyless
+    /// `/v1/search/public`, which is only selected when the user opts in with
+    /// `KEENABLE_KEYLESS=1` (it is never a fallback).
+    Keenable(Option<String>),
 }
 
 impl SearchProvider {
@@ -2432,30 +2436,50 @@ impl SearchProvider {
             Self::Tavily(_) => "tavily",
             Self::Exa(_) => "exa",
             Self::Searxng(_) => "searxng",
+            Self::Keenable(_) => "keenable",
         }
     }
 }
 
 pub fn detect_search_provider_with_env(env: &HashMap<OsString, OsString>) -> Option<SearchProvider> {
+    pick_search_provider(&|var| search_env_value(env, var))
+}
+
+/// The provider choice, with the variable lookup injected so the order is testable
+/// without touching the process environment.
+fn pick_search_provider(lookup: &dyn Fn(&str) -> Option<String>) -> Option<SearchProvider> {
     for (var, ctor) in [
         ("BRAVE_API_KEY", SearchProvider::Brave as fn(String) -> SearchProvider),
         ("TAVILY_API_KEY", SearchProvider::Tavily as fn(String) -> SearchProvider),
         ("EXA_API_KEY", SearchProvider::Exa as fn(String) -> SearchProvider),
         ("SEARXNG_URL", SearchProvider::Searxng as fn(String) -> SearchProvider),
+        // Keenable is last, so it never displaces a provider already configured.
+        ("KEENABLE_API_KEY", (|key| SearchProvider::Keenable(Some(key))) as fn(String) -> SearchProvider),
     ] {
-        let from_shell = env
-            .iter()
-            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(var))
-            .map(|(_, v)| v.to_string_lossy().into_owned());
-        let val_opt = from_shell.or_else(|| std::env::var(var).ok());
-        if let Some(val) = val_opt {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(ctor(trimmed.to_string()));
-            }
+        if let Some(val) = lookup(var) {
+            return Some(ctor(val));
         }
     }
-    None
+    // Keyless Keenable (`/v1/search/public`) is an explicit opt-in only: it is
+    // selected solely when the user sets `KEENABLE_KEYLESS=1` (or `true`), and
+    // only after every keyed provider above has been ruled out.
+    match lookup("KEENABLE_KEYLESS") {
+        Some(flag) if flag == "1" || flag.eq_ignore_ascii_case("true") => {
+            Some(SearchProvider::Keenable(None))
+        }
+        _ => None,
+    }
+}
+
+/// A trimmed, non-empty value from the shell env map first, then the process env.
+fn search_env_value(env: &HashMap<OsString, OsString>, var: &str) -> Option<String> {
+    let from_shell = env
+        .iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(var))
+        .map(|(_, v)| v.to_string_lossy().into_owned());
+    let val = from_shell.or_else(|| std::env::var(var).ok())?;
+    let trimmed = val.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 pub fn detect_search_provider() -> Option<SearchProvider> {
@@ -2465,7 +2489,7 @@ pub fn detect_search_provider() -> Option<SearchProvider> {
 pub fn search_provider_status() -> String {
     match detect_search_provider() {
         Some(p) => format!("ready ({})", p.name()),
-        None => "none configured (set BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, or SEARXNG_URL)"
+        None => "none configured (set BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, SEARXNG_URL, or KEENABLE_API_KEY)"
             .to_string(),
     }
 }
@@ -2514,7 +2538,7 @@ pub async fn run_websearch_with_env(
     let Some(provider) = detect_search_provider_with_env(env) else {
         return SearchOutcome {
             stdout: String::new(),
-            stderr: "websearch: no search provider configured — set BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, or SEARXNG_URL\n".to_string(),
+            stderr: "websearch: no search provider configured — set BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, SEARXNG_URL, or KEENABLE_API_KEY\n".to_string(),
             exit_code: 1,
             web_tag: "web · unconfigured".to_string(),
             original_bytes: 0,
@@ -2702,6 +2726,25 @@ async fn query_provider(
             .send()
             .await
             .map_err(|e| e.to_string())?,
+        SearchProvider::Keenable(key) => {
+            let body = serde_json::json!({ "query": query, "max_results": limit });
+            let req = match key {
+                Some(key) => rt
+                    .strict_client
+                    .post("https://api.keenable.ai/v1/search")
+                    .header("X-API-Key", key),
+                // Keyless calls must name the app in `X-Keenable-Title`.
+                None => rt
+                    .strict_client
+                    .post("https://api.keenable.ai/v1/search/public")
+                    .header("X-Keenable-Title", "fastsh"),
+            };
+            req.json(&body)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?
+        }
         SearchProvider::Searxng(base) => {
             let url = format!("{}/search", base.trim_end_matches('/'));
             rt.provider_client
@@ -2736,9 +2779,10 @@ pub fn parse_provider_results(provider: &SearchProvider, val: &Value, limit: usi
             .get("web")
             .and_then(|w| w.get("results"))
             .and_then(|r| r.as_array()),
-        SearchProvider::Tavily(_) | SearchProvider::Exa(_) | SearchProvider::Searxng(_) => {
-            val.get("results").and_then(|r| r.as_array())
-        }
+        SearchProvider::Tavily(_)
+        | SearchProvider::Exa(_)
+        | SearchProvider::Searxng(_)
+        | SearchProvider::Keenable(_) => val.get("results").and_then(|r| r.as_array()),
     };
     let Some(items) = arr else {
         return Vec::new();
@@ -2759,6 +2803,11 @@ pub fn parse_provider_results(provider: &SearchProvider, val: &Value, limit: usi
             let snippet = match provider {
                 SearchProvider::Brave(_) => item
                     .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                SearchProvider::Keenable(_) => item
+                    .get("snippet")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
@@ -2915,6 +2964,66 @@ mod tests {
         assert_eq!(
             parse_provider_results(&SearchProvider::Searxng("http://x".into()), &searx, 5),
             vec![SearchHit { title: "S1".into(), url: "https://s.test".into(), snippet: "desc s".into() }]
+        );
+    }
+
+    #[test]
+    fn parses_keenable_results() {
+        let keenable = serde_json::json!({
+            "query": "q",
+            "mode": "pro",
+            "results": [
+                {"title": "K1", "url": "https://k.test", "snippet": "desc k", "published_at": "2026-10-30T00:00:00Z"},
+                {"title": "dup", "url": "https://k.test", "snippet": "again"},
+                {"url": "https://k2.test"}
+            ]
+        });
+        let want = vec![
+            SearchHit { title: "K1".into(), url: "https://k.test".into(), snippet: "desc k".into() },
+            SearchHit { title: "https://k2.test".into(), url: "https://k2.test".into(), snippet: "".into() },
+        ];
+        // Keyed and keyless answer in the same shape.
+        for provider in [SearchProvider::Keenable(Some("k".into())), SearchProvider::Keenable(None)] {
+            assert_eq!(parse_provider_results(&provider, &keenable, 5), want);
+        }
+        assert_eq!(SearchProvider::Keenable(None).name(), "keenable");
+    }
+
+    fn pick(vars: &[(&str, &str)]) -> Option<SearchProvider> {
+        pick_search_provider(&|name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    #[test]
+    fn keenable_is_last_and_keyless_is_opt_in_only() {
+        // Never displaces a provider that is already configured.
+        for (var, want) in [
+            ("BRAVE_API_KEY", "brave"),
+            ("TAVILY_API_KEY", "tavily"),
+            ("EXA_API_KEY", "exa"),
+            ("SEARXNG_URL", "searxng"),
+        ] {
+            let got = pick(&[("KEENABLE_API_KEY", "kk"), ("KEENABLE_KEYLESS", "1"), (var, "x")]);
+            assert_eq!(got.map(|p| p.name()), Some(want), "{var} must win");
+        }
+        // A key alone selects the keyed endpoint.
+        assert_eq!(
+            pick(&[("KEENABLE_API_KEY", "kk")]),
+            Some(SearchProvider::Keenable(Some("kk".into())))
+        );
+        // Keyless only on an explicit opt-in; nothing else turns it on.
+        assert_eq!(pick(&[]), None);
+        assert_eq!(pick(&[("KEENABLE_KEYLESS", "0")]), None);
+        assert_eq!(pick(&[("KEENABLE_KEYLESS", "yes")]), None);
+        assert_eq!(pick(&[("KEENABLE_KEYLESS", "1")]), Some(SearchProvider::Keenable(None)));
+        assert_eq!(pick(&[("KEENABLE_KEYLESS", "TRUE")]), Some(SearchProvider::Keenable(None)));
+        // A configured key beats the keyless opt-in.
+        assert_eq!(
+            pick(&[("KEENABLE_KEYLESS", "1"), ("KEENABLE_API_KEY", "kk")]),
+            Some(SearchProvider::Keenable(Some("kk".into())))
         );
     }
 

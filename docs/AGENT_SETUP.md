@@ -168,7 +168,8 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`):
 | `XDG_CONFIG_HOME` | Override XDG config root for OpenCode & Muse (supports `~`; default `%USERPROFILE%\.config`) | `~/.config` |
 | `PI_CODING_AGENT_DIR` | Override Pi agent config directory (supports `~`; default `%USERPROFILE%\.pi\agent`) | `~/.pi/agent` |
 | `PI_CONFIG_DIR` / `OMP_PROFILE` | Override Oh-My-Pi root dir name (default `.omp`) and active profile (`~/.omp/profiles/<name>/agent`) | `work` |
-| `BRAVE_API_KEY` / `TAVILY_API_KEY` / `EXA_API_KEY` / `SEARXNG_URL` | Enable `websearch` (first configured wins) | `your-api-key` |
+| `BRAVE_API_KEY` / `TAVILY_API_KEY` / `EXA_API_KEY` / `SEARXNG_URL` / `KEENABLE_API_KEY` | Enable `websearch` (first configured wins, in that order; Keenable is last, so it never replaces one you already set) | `your-api-key` |
+| `KEENABLE_KEYLESS` | Explicit opt-in (`1`/`true`) to use Keenable's keyless `/v1/search/public` endpoint when no key above is set. Off by default; never a fallback. Keenable logs search queries and results on its default data policy, with or without a key (<https://docs.keenable.ai/data-privacy>) | `1` |
 
 ---
 
